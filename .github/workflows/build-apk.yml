@@ -1,0 +1,179 @@
+name: Build XSTAR MOTION APK
+
+on:
+  push:
+    paths:
+      - '**.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path ZIP di repository (kosongkan untuk deteksi otomatis)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deteksi satu file ZIP proyek
+        id: zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.zip_path }}" ]; then
+            ZIP="${{ github.event.inputs.zip_path }}"
+            [ -f "$ZIP" ] || { echo "::error::File $ZIP tidak ditemukan"; exit 1; }
+          else
+            mapfile -t ZIPS < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' | sort)
+            echo "ZIP ditemukan: ${#ZIPS[@]}"
+            printf '%s\n' "${ZIPS[@]:-}"
+            if [ "${#ZIPS[@]}" -eq 0 ]; then
+              echo "::error::Tidak ada file ZIP di repository. Upload satu ZIP proyek."; exit 1
+            fi
+            if [ "${#ZIPS[@]}" -gt 1 ]; then
+              echo "::error::Ada ${#ZIPS[@]} file ZIP (ambigu). Sisakan satu ZIP, atau jalankan manual dan isi zip_path."; exit 1
+            fi
+            ZIP="${ZIPS[0]}"
+          fi
+          echo "Memakai: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Ekstrak ZIP dan cari root proyek
+        id: root
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEST="$RUNNER_TEMP/project"
+          rm -rf "$DEST"; mkdir -p "$DEST"
+          unzip -q "${{ steps.zip.outputs.zip }}" -d "$DEST"
+          # buang metadata macOS
+          rm -rf "$DEST/__MACOSX"
+          mapfile -t SETS < <(find "$DEST" \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -not -path '*/build/*' | awk '{print gsub("/","/"), $0}' | sort -n | cut -d' ' -f2-)
+          if [ "${#SETS[@]}" -eq 0 ]; then
+            echo "::error::settings.gradle(.kts) tidak ditemukan di dalam ZIP"; find "$DEST" -maxdepth 3 | head -50; exit 1
+          fi
+          ROOT="$(dirname "${SETS[0]}")"
+          DEPTH0=$(echo "${SETS[0]}" | tr -cd '/' | wc -c)
+          if [ "${#SETS[@]}" -gt 1 ]; then
+            DEPTH1=$(echo "${SETS[1]}" | tr -cd '/' | wc -c)
+            if [ "$DEPTH0" -eq "$DEPTH1" ]; then
+              echo "::error::Lebih dari satu root proyek pada kedalaman yang sama:"; printf '%s\n' "${SETS[@]}"; exit 1
+            fi
+          fi
+          echo "Root proyek: $ROOT"
+          echo "dir=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Validasi struktur proyek
+        shell: bash
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -euo pipefail
+          ERR=0
+          chk() { if [ ! -e "$1" ]; then echo "::error::File wajib tidak ada: $1"; ERR=1; fi; }
+          chk build.gradle.kts; chk gradle.properties; chk app/build.gradle.kts
+          chk app/src/main/AndroidManifest.xml
+          find app/src/main -name '*.kt' | grep -q . || { echo "::error::Tidak ada source Kotlin"; ERR=1; }
+          NS=$(grep -oP 'namespace\s*=\s*"\K[^"]+' app/build.gradle.kts || true)
+          AID=$(grep -oP 'applicationId\s*=\s*"\K[^"]+' app/build.gradle.kts || true)
+          MIN=$(grep -oP 'minSdk\s*=\s*\K[0-9]+' app/build.gradle.kts || true)
+          CMP=$(grep -oP 'compileSdk\s*=\s*\K[0-9]+' app/build.gradle.kts || true)
+          AGP=$(grep -oP 'com.android.application"\) version "\K[^"]+' build.gradle.kts || true)
+          KT=$(grep -oP 'org.jetbrains.kotlin.android"\) version "\K[^"]+' build.gradle.kts || true)
+          KSP=$(grep -oP 'com.google.devtools.ksp"\) version "\K[^"]+' build.gradle.kts || true)
+          CC=$(grep -oP 'kotlinCompilerExtensionVersion\s*=\s*"\K[^"]+' app/build.gradle.kts || true)
+          GR=$(grep -oP 'gradle-\K[0-9.]+(?=-bin)' gradle/wrapper/gradle-wrapper.properties 2>/dev/null || echo "8.7")
+          {
+            echo "### Validasi proyek"
+            echo "| Item | Nilai |"; echo "|---|---|"
+            echo "| namespace | $NS |"; echo "| applicationId | $AID |"
+            echo "| minSdk / compileSdk | $MIN / $CMP |"
+            echo "| AGP | $AGP |"; echo "| Kotlin | $KT |"; echo "| KSP | $KSP |"
+            echo "| Compose compiler | $CC |"; echo "| Gradle | $GR |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ -n "$NS" ] || { echo "::error::namespace belum diatur"; ERR=1; }
+          [ -n "$AID" ] || { echo "::error::applicationId belum diatur"; ERR=1; }
+          if [ -n "$MIN" ] && [ "$MIN" -lt 21 ]; then echo "::error::minSdk terlalu rendah ($MIN)"; ERR=1; fi
+          if [ -n "$KT" ] && [ -n "$KSP" ] && [ "${KSP%%-*}" != "$KT" ]; then echo "::error::KSP ($KSP) tidak cocok dengan Kotlin ($KT)"; ERR=1; fi
+          if [ "$KT" = "1.9.24" ] && [ "$CC" != "1.5.14" ]; then echo "::error::Compose compiler $CC tidak cocok dengan Kotlin 1.9.24 (butuh 1.5.14)"; ERR=1; fi
+          if [ -n "$AGP" ]; then
+            case "$AGP" in 8.5.*) if [ "$(printf '%s\n8.7\n' "$GR" | sort -V | head -1)" != "8.7" ]; then echo "::error::AGP $AGP butuh Gradle >= 8.7"; ERR=1; fi;; esac
+          fi
+          # sinkron: package dari manifest/kotlin sesuai namespace
+          if [ -n "$NS" ] && ! grep -rq "^package $NS" app/src/main/java 2>/dev/null; then echo "::warning::Tidak ada source dengan package $NS"; fi
+          exit $ERR
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Terima lisensi SDK dan pasang platform
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - name: Build APK debug
+        shell: bash
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          set -o pipefail
+          if [ -f gradle/wrapper/gradle-wrapper.jar ] && [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            echo "Gradle Wrapper jar tidak ada di ZIP, memakai Gradle 8.7 dari runner."
+            gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
+
+      - name: Ringkasan error
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### Build gagal"
+            echo "Baris penyebab utama:"
+            echo '```'
+            grep -nE "^e: |error:|FAILED|What went wrong|Execution failed|Could not resolve|Unresolved reference" "$RUNNER_TEMP/build.log" | head -40 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::error::Build gagal. Lihat ringkasan di atas dan unduh artifact build-log."
+
+      - name: Unggah log build
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+
+      - name: Kumpulkan APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apk"
+          find "${{ steps.root.outputs.dir }}/app/build/outputs/apk/debug" -name '*.apk' -exec cp {} "$RUNNER_TEMP/apk/XSTAR-MOTION-debug.apk" \;
+          ls -l "$RUNNER_TEMP/apk"
+          [ -f "$RUNNER_TEMP/apk/XSTAR-MOTION-debug.apk" ] || { echo "::error::APK tidak ditemukan"; exit 1; }
+
+      - name: Unggah APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: XSTAR-MOTION-APK
+          path: ${{ runner.temp }}/apk/XSTAR-MOTION-debug.apk
+          if-no-files-found: error
